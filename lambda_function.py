@@ -1,21 +1,33 @@
-"""timecapsule-dev-mailer: turns capsule.sealed events from SQS into notification rows.
+"""timecapsule-dev-mailer: turns capsule.sealed events from SQS into real e-mails.
 
-The web server used to wait MAIL_DELAY_SECONDS (a slow mail server) and then insert
-a row into `notifications` inside the "Seal capsule" request. Now the server only
-publishes the event, and this function does the slow part in the background.
+For each event the function writes one row to `notifications` (shown in the app) and
+sends the e-mail through Amazon SES. The SES message id is stored in
+`notifications.email_message_id`.
 
 SQS delivers a message at least once, so the same event may arrive twice. The row is
-written with the event id in `notifications.event_id`, which has a UNIQUE index:
-a repeated event hits ON CONFLICT DO NOTHING and creates nothing.
+written with the event id in `notifications.event_id` (UNIQUE), so a repeated event
+creates no second row. A row that already has `email_message_id` is not sent again.
+If SES fails, the row stays without `email_message_id`, the function reports the
+message as failed and SQS delivers it again (after 3 attempts it goes to the DLQ).
 """
 import json
 import os
 import ssl
-import time
 
+import boto3
 import pg8000.native
 
 _conn = None
+_ses = None
+
+
+def ses():
+    """SES v2 client. The endpoint comes from the region of the function; inside the VPC
+    it resolves to the interface endpoint com.amazonaws.eu-central-1.email."""
+    global _ses
+    if _ses is None:
+        _ses = boto3.client("sesv2")
+    return _ses
 
 
 def db():
@@ -62,8 +74,11 @@ def handle(event):
     event_id = event["event_id"]
     conn = db()
 
-    if conn.run("SELECT 1 FROM notifications WHERE event_id = :e", e=event_id):
-        print(f"{event_id}: duplicate, notification already exists")
+    existing = conn.run(
+        "SELECT id, email_message_id FROM notifications WHERE event_id = :e", e=event_id
+    )
+    if existing and existing[0][1]:
+        print(f"{event_id}: duplicate, e-mail already sent ({existing[0][1]})")
         return
 
     rows = conn.run(
@@ -78,21 +93,48 @@ def handle(event):
         return
     capsule_id, user_id, title, open_at, recipient = rows[0]
 
-    # Pretend we talk to a slow mail server, as mail_send() did in the web request.
-    time.sleep(float(os.environ.get("MAIL_DELAY_SECONDS", "3")))
-
     text = f'Capsule "{title}" was sealed for you until {format_utc(open_at)}.'
-    inserted = conn.run(
-        """INSERT INTO notifications (capsule_id, user_id, recipient, message, event_id)
-           VALUES (:c, :u, :r, :m, :e)
-           ON CONFLICT (event_id) DO NOTHING
-           RETURNING id""",
-        c=capsule_id, u=user_id, r=recipient, m=text, e=event_id,
-    )
-    if inserted:
-        print(f"{event_id}: notification {inserted[0][0]} for capsule {capsule_id}")
+
+    if existing:
+        notification_id = existing[0][0]  # row written, e-mail failed last time: retry it
     else:
-        print(f"{event_id}: duplicate, notification already exists")
+        inserted = conn.run(
+            """INSERT INTO notifications (capsule_id, user_id, recipient, message, event_id)
+               VALUES (:c, :u, :r, :m, :e)
+               ON CONFLICT (event_id) DO NOTHING
+               RETURNING id""",
+            c=capsule_id, u=user_id, r=recipient, m=text, e=event_id,
+        )
+        if not inserted:
+            print(f"{event_id}: duplicate, notification already exists")
+            return
+        notification_id = inserted[0][0]
+
+    message_id = send_email(recipient, f"TimeCapsule: {title}", text)
+    conn.run(
+        """UPDATE notifications
+              SET email_message_id = :m, email_sent_at = NOW() AT TIME ZONE 'UTC'
+            WHERE id = :id""",
+        m=message_id, id=notification_id,
+    )
+    print(f"{event_id}: notification {notification_id}, SES message {message_id}")
+
+
+def send_email(recipient, subject, text):
+    """Send one plain-text e-mail through SES. Raises on any SES error."""
+    request = {
+        "FromEmailAddress": os.environ["MAIL_FROM"],
+        "Destination": {"ToAddresses": [recipient]},
+        "Content": {
+            "Simple": {
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Body": {"Text": {"Data": text + "\n\nTimeCapsule", "Charset": "UTF-8"}},
+            }
+        },
+    }
+    if os.environ.get("SES_CONFIGURATION_SET"):
+        request["ConfigurationSetName"] = os.environ["SES_CONFIGURATION_SET"]
+    return ses().send_email(**request)["MessageId"]
 
 
 def lambda_handler(event, context):

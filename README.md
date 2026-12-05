@@ -2,7 +2,7 @@
 
 AWS Lambda function `timecapsule-dev-mailer` for [TimeCapsule](https://github.com/hakonn5-cloud/timecapsule) (Lab 7: serverless and events).
 
-Reads `capsule.sealed` events from the SQS queue `timecapsule-dev-mail`, waits `MAIL_DELAY_SECONDS` (a slow mail server) and writes one row to `notifications`. A repeated message does not create a second row: the event id is stored in `notifications.event_id` (UNIQUE) and the insert uses `ON CONFLICT DO NOTHING`. Failed messages of a batch are reported with `batchItemFailures`.
+Reads `capsule.sealed` events from the SQS queue `timecapsule-dev-mail`, writes one row to `notifications` and sends a real e-mail through Amazon SES (individual work). The SES message id is saved in `notifications.email_message_id`. A repeated message does not create a second row (`notifications.event_id` is UNIQUE, the insert uses `ON CONFLICT DO NOTHING`) and a row that already has `email_message_id` is not sent again. If SES fails, the message is reported in `batchItemFailures`, SQS delivers it again and the retry sends the e-mail for the existing row; after 3 attempts it goes to `timecapsule-dev-mail-dlq`.
 
 Event formats: [docs/events.md](https://github.com/hakonn5-cloud/timecapsule/blob/main/docs/events.md).
 
@@ -25,4 +25,7 @@ Handler `lambda_function.lambda_handler`, runs in the private subnets of `timeca
 | -------- | ------- |
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` | RDS PostgreSQL connection |
 | `DB_PASSWORD` | database password (set in the Lambda console, never committed) |
-| `MAIL_DELAY_SECONDS` | simulated mail server delay, default 3 |
+| `MAIL_FROM` | verified SES identity used as the sender |
+| `SES_CONFIGURATION_SET` | optional SES configuration set |
+
+IAM: the role `timecapsule-dev-mailer-role-artiom` has the policy `timecapsule-dev-app-ses-artiom` (`ses:SendEmail` on the sender identity only). The function has no internet access: it reaches SES through the interface VPC endpoint `com.amazonaws.eu-central-1.email` with private DNS. `boto3` comes with the Lambda Python runtime and is not packaged.
